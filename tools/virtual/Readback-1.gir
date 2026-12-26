@@ -1,0 +1,15 @@
+<?xml version="1.0"?>
+<!-- SPDX-License-Identifier: GPL-3.0-only -->
+<repository version="1.2" xmlns="http://www.gtk.org/introspection/core/1.0"
+ xmlns:c="http://www.gtk.org/introspection/c/1.0">
+ <include name="GObject" version="2.0"/>
+ <namespace name="Readback" version="1" shared-library="libreadback.so" c:identifier-prefixes="Readback" c:symbol-prefixes="readback">
+  <function name="get" c:identifier="readback_get">
+   <return-value transfer-ownership="full"><type name="GLib.Bytes" c:type="GBytes*"/></return-value>
+   <parameters>
+    <parameter name="frame" transfer-ownership="none"><type name="GObject.Object" c:type="GObject*"/></parameter>
+    <parameter name="format" transfer-ownership="none"><type name="gint" c:type="int"/></parameter>
+   </parameters>
+  </function>
+ </namespace>
+</repository>

@@ -1,0 +1,173 @@
+--- a/src/compositor/meta-multi-texture-format.c
++++ b/src/compositor/meta-multi-texture-format.c
+@@ -834,6 +834,34 @@
+                   snippet_source,
+                   snippet_color_var);
+ 
++  /* P010 stores its ten bits in the high bits of UNORM16. The YUV
++   * matrices below use code coordinates normalised by 255, including
++   * their chroma zero at 128/255. In limited range, code 64 is 16,
++   * 940 is 235, and chroma 512 is 128 in those coordinates. Convert
++   * before the matrix, preserving fractional samples from filtering.
++   */
++  if (format == META_MULTI_TEXTURE_FORMAT_P010)
++    {
++      switch (coeffs)
++        {
++        case META_MULTI_TEXTURE_COEFFICIENTS_BT601_LIMITED:
++        case META_MULTI_TEXTURE_COEFFICIENTS_BT709_LIMITED:
++        case META_MULTI_TEXTURE_COEFFICIENTS_BT2020_LIMITED:
++          g_string_append (snippet_source,
++                           "  cogl_color_out.xyz *= 65535.0 / (64.0 * 4.0 * 255.0);\n");
++          break;
++        case META_MULTI_TEXTURE_COEFFICIENTS_BT601_FULL:
++        case META_MULTI_TEXTURE_COEFFICIENTS_BT709_FULL:
++        case META_MULTI_TEXTURE_COEFFICIENTS_BT2020_FULL:
++          g_string_append (snippet_source,
++                           "  cogl_color_out.xyz *= 65535.0 / (64.0 * 1023.0);\n"
++                           "  cogl_color_out.yz += vec2 (128.0/255.0 - 512.0/1023.0);\n");
++          break;
++        default:
++          break;
++        }
++    }
++
+   append_snippet (&coeffs_table[coeffs],
+                   snippet_globals,
+                   snippet_source,
+--- a/src/compositor/meta-shaped-texture.c
++++ b/src/compositor/meta-shaped-texture.c
+@@ -90,6 +90,7 @@
+   MetaMultiTexture *texture;
+   CoglTexture *mask_texture;
+   ClutterColorState *color_state;
++  ClutterColorState *pq_color_state;
+ 
+   CoglPipeline *base_pipeline;
+   CoglPipeline *combined_pipeline;
+@@ -143,6 +144,7 @@
+       stex->clutter_context = g_value_get_object (value);
+       break;
+     case PROP_COLOR_STATE:
++      g_clear_object (&stex->pq_color_state);
+       g_set_object (&stex->color_state, g_value_get_object (value));
+       break;
+     default:
+@@ -336,6 +338,7 @@
+ 
+   g_clear_object (&stex->texture);
+   g_clear_object (&stex->color_state);
++  g_clear_object (&stex->pq_color_state);
+ 
+   meta_shaped_texture_set_mask_texture (stex, NULL);
+   meta_shaped_texture_reset_pipelines (stex);
+@@ -454,6 +457,70 @@
+   return pipeline;
+ }
+ 
++static gboolean
++is_pq_state (ClutterColorState *state)
++{
++  const ClutterEOTF *eotf;
++
++  if (!CLUTTER_IS_COLOR_STATE_PARAMS (state))
++    return FALSE;
++
++  eotf = clutter_color_state_params_get_eotf (CLUTTER_COLOR_STATE_PARAMS (state));
++  return (eotf->type == CLUTTER_EOTF_TYPE_NAMED &&
++          eotf->tf_name == CLUTTER_TRANSFER_FUNCTION_PQ);
++}
++
++/* Treat PQ content on a PQ display as absolute light. Clutter maps
++ * reference whites twice, from the surface to the blend buffer and
++ * then to the output. Use the actual output reference for the first
++ * step so those factors cancel. Keep the client's description intact.
++ * A surface can span two views with different display settings.
++ */
++static ClutterColorState *
++get_view_color_state (MetaShapedTexture   *stex,
++                      ClutterPaintContext *paint_context)
++{
++  ClutterColorState *source = stex->color_state;
++  ClutterColorState *output;
++  ClutterColorStateParams *params;
++  ClutterStageView *view;
++  ClutterLuminance lum;
++  float ref;
++
++  if (!is_pq_state (source))
++    return source;
++
++  view = clutter_paint_context_get_stage_view (paint_context);
++  if (!view)
++    return source;
++
++  output = clutter_stage_view_get_output_color_state (view);
++  if (!is_pq_state (output))
++    return source;
++
++  ref = clutter_color_state_get_luminance (output)->ref;
++  lum = *clutter_color_state_get_luminance (source);
++  if (!(ref > 0.0f) || ref == lum.ref)
++    return source;
++
++  if (stex->pq_color_state &&
++      clutter_color_state_get_luminance (stex->pq_color_state)->ref == ref)
++    return stex->pq_color_state;
++
++  params = CLUTTER_COLOR_STATE_PARAMS (source);
++  lum.type = CLUTTER_LUMINANCE_TYPE_EXPLICIT;
++  lum.ref = ref;
++  g_clear_object (&stex->pq_color_state);
++  stex->pq_color_state =
++    clutter_color_state_params_new_from_primitives (
++      stex->clutter_context,
++      *clutter_color_state_params_get_colorimetry (params),
++      *clutter_color_state_params_get_eotf (params),
++      lum);
++
++  return stex->pq_color_state;
++}
++
+ static void
+ attach_color_transform (ClutterColorState               *color_state,
+                         ClutterColorState               *target_color_state,
+@@ -474,7 +541,7 @@
+   ClutterColorState *target_color_state;
+   CoglPipeline *pipeline;
+ 
+-  color_state = stex->color_state;
++  color_state = get_view_color_state (stex, paint_context);
+   target_color_state =
+     clutter_paint_context_get_target_color_state (paint_context);
+ 
+@@ -501,7 +568,7 @@
+   ClutterColorState *target_color_state;
+   CoglPipeline *pipeline;
+ 
+-  color_state = stex->color_state;
++  color_state = get_view_color_state (stex, paint_context);
+   target_color_state =
+     clutter_paint_context_get_target_color_state (paint_context);
+ 
+@@ -536,7 +603,7 @@
+   ClutterColorState *target_color_state;
+   CoglPipeline *pipeline;
+ 
+-  color_state = stex->color_state;
++  color_state = get_view_color_state (stex, paint_context);
+   target_color_state =
+     clutter_paint_context_get_target_color_state (paint_context);
+ 
+@@ -1244,7 +1311,10 @@
+   g_return_if_fail (META_IS_SHAPED_TEXTURE (stex));
+ 
+   if (g_set_object (&stex->color_state, color_state))
+-    meta_shaped_texture_reset_pipelines (stex);
++    {
++      g_clear_object (&stex->pq_color_state);
++      meta_shaped_texture_reset_pipelines (stex);
++    }
+ }
+ 
+ /**

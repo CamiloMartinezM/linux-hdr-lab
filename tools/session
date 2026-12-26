@@ -1,0 +1,207 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-3.0-only
+"""One-shot Fedora 45 experiment. Never restarts Shell or replaces a system file."""
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import subprocess as sp
+import sys
+import tempfile
+from pathlib import Path
+
+HOME = Path.home()
+ROOT = HOME / ".local/share/linux-hdr-lab/gnome"
+LIB = ROOT / "lib"
+NAME = "libmutter-51.so.0"
+GUARD = ROOT / "guard"
+TICKET = ROOT / "once.json"
+UNIT = "org.gnome.Shell@user.service"
+DROPIN = HOME / ".config/systemd/user" / (UNIT + ".d") / "79-linux-hdr-lab.conf"
+RUNTIME = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"))
+ENV = RUNTIME / "linux-hdr-lab.env"
+SYSTEM = [
+    Path("/usr/bin/gnome-shell"),
+    Path("/usr/lib64") / NAME,
+    Path("/usr/lib64/gnome-shell/libshell-51.so"),
+    Path("/usr/lib/systemd/user/org.gnome.Shell@.service"),
+    *(Path("/usr/lib64/mutter-51") / f"libmutter-{item}-51.so.0" for item in ("clutter", "cogl", "mtk")),
+]
+PACKAGES = "mutter-51.2-1.fc45.x86_64\ngnome-shell-51.2-1.fc45.x86_64"
+OVERRIDE = """# Managed by linux-hdr-lab. Keep the vendor ExecStart.
+[Service]
+EnvironmentFile=-%t/linux-hdr-lab.env
+ExecStartPre=-/usr/bin/rm -f %t/linux-hdr-lab.env
+ExecStartPre=-%h/.local/share/linux-hdr-lab/gnome/guard --prepare
+ExecStartPost=-/usr/bin/rm -f %t/linux-hdr-lab.env
+ExecStopPost=-/usr/bin/rm -f %t/linux-hdr-lab.env
+"""
+
+
+def write(path: Path, data: bytes, mode: int = 0o600) -> None:
+    """Replace one private file atomically."""
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
+        out.write(data)
+        os.fchmod(out.fileno(), mode)
+    os.replace(out.name, path)
+
+
+def query(*args: str) -> str:
+    """Keep local paths and raw systemd and linker output private."""
+    return sp.check_output(args, stderr=sp.DEVNULL, text=True, timeout=8).strip()
+
+
+def matches() -> bool:
+    """Gate the system-specific ABI and reject inherited library overrides."""
+    return (
+        not os.getenv("LD_LIBRARY_PATH")
+        and not os.getenv("LD_PRELOAD")
+        and re.fullmatch(r"/[a-zA-Z0-9/_.-]+", str(HOME)) is not None
+        and query("/usr/bin/rpm", "-q", "mutter", "gnome-shell") == PACKAGES
+    )
+
+
+def manifest() -> list[str]:
+    """Fingerprint the tested library and the local Shell runtime at the time of arming."""
+    if not matches() or set(LIB.iterdir()) != {LIB / NAME} or (LIB / NAME).is_symlink():
+        raise RuntimeError("Unexpected GNOME runtime or candidate contents.")
+    files = [*SYSTEM, LIB / NAME, GUARD, DROPIN]
+    return [hashlib.sha256(path.read_bytes()).hexdigest() for path in files]
+
+
+def linked() -> bool:
+    """Require Shell to resolve the candidate and all its symbols."""
+    result = sp.run(
+        ["/usr/bin/ldd", "-r", "/usr/bin/gnome-shell"],
+        capture_output=True,
+        env={"LD_LIBRARY_PATH": str(LIB), "PATH": "/usr/bin", "LC_ALL": "C"},
+        text=True,
+        timeout=8,
+        check=False,
+    )
+    text = result.stdout + result.stderr
+    return (
+        result.returncode == 0
+        and str(LIB / NAME) in text
+        and "not found" not in text
+        and "undefined symbol" not in text
+    )
+
+
+def prepare() -> None:
+    """Consume the ticket before attempting a launch, even if a check fails."""
+    ENV.unlink(missing_ok=True)
+    if not TICKET.is_file():
+        return
+    ticket = TICKET.read_bytes()
+    TICKET.unlink()
+    if json.loads(ticket) == manifest() and linked():
+        write(ENV, f"LD_LIBRARY_PATH={LIB}\n".encode())
+
+
+def loaded() -> str:
+    """Identify just the current Shell's mapped library, if observable."""
+    try:
+        pid = query("/usr/bin/systemctl", "--user", "show", "-p", "MainPID", "--value", UNIT)
+        maps = Path("/proc", pid, "maps").read_text()
+        if str(LIB / NAME) in maps:
+            return "experiment"
+        if str(SYSTEM[1].resolve()) in maps:
+            return "system"
+    except (OSError, sp.SubprocessError):
+        pass
+    return "unknown or another build"
+
+
+def check_paths() -> None:
+    """Never replace a foreign drop-in or follow a local override symlink."""
+    if os.getuid() == 0 or HOME.resolve() != HOME or not HOME.is_absolute():
+        raise RuntimeError("Use a regular account with its normal home directory.")
+    for path in (DROPIN, GUARD, TICKET, LIB / NAME, ENV):
+        if path.resolve() != path or path.is_symlink():
+            raise RuntimeError("Refusing a redirected experiment path.")
+    if DROPIN.exists() and DROPIN.read_text() != OVERRIDE:
+        raise RuntimeError("The target drop-in is managed elsewhere. Leaving it unchanged.")
+
+
+def reload_units() -> None:
+    """Reread user unit definitions without restarting a service."""
+    query("/usr/bin/systemctl", "--user", "daemon-reload")
+
+
+def arm(candidate: Path) -> None:
+    """Stage a private copy and arm a single Shell start. Require an unmodified baseline."""
+    check_paths()
+    if not matches() or loaded() != "system":
+        raise RuntimeError("Start from the exact stock Fedora GNOME session in docs/experiment.md.")
+    if TICKET.exists() or ENV.exists():
+        raise RuntimeError("A trial is pending. Run tools/session off first.")
+    overrides = query("/usr/bin/systemctl", "--user", "show", "-p", "DropInPaths", "--value", UNIT)
+    allowed = {str(DROPIN), "/usr/lib/systemd/user/service.d/10-timeout-abort.conf"}
+    if set(overrides.split()) - allowed or any(p != DROPIN for p in DROPIN.parent.glob("*.conf")):
+        raise RuntimeError("Another Shell override is present. Resolve the conflict before testing.")
+    if (
+        candidate.is_symlink()
+        or not candidate.is_file()
+        or candidate.stat().st_uid != os.getuid()
+        or candidate.stat().st_mode & 0o022
+    ):
+        raise RuntimeError("Use your own private build from tools/build-mutter.")
+    if LIB.exists() and set(LIB.iterdir()) - {LIB / NAME}:
+        raise RuntimeError("The experiment library directory must contain only the candidate.")
+    write(LIB / NAME, candidate.read_bytes(), 0o700)
+    write(GUARD, Path(__file__).read_bytes(), 0o700)
+    if not linked():
+        raise RuntimeError("Shell dependency check failed. No launch armed.")
+    write(DROPIN, OVERRIDE.encode())
+    try:
+        fingerprint = manifest()
+        reload_units()
+        write(TICKET, json.dumps(fingerprint).encode())
+    except BaseException:
+        TICKET.unlink(missing_ok=True)
+        DROPIN.unlink(missing_ok=True)
+        raise
+    print("Armed for one Shell start. Save your work and log out when ready.")
+
+
+def off() -> None:
+    """Remove only our ticket, environment and drop-in. Leave a loaded library alone."""
+    check_paths()
+    for path in (TICKET, ENV, DROPIN):
+        path.unlink(missing_ok=True)
+    reload_units()
+    print("Trial disarmed. A running session keeps its current library until logout.")
+
+
+def main() -> None:
+    """Status is the default. There is deliberately no permanent enable action."""
+    os.umask(0o077)
+    if sys.argv[1:] == ["--prepare"]:
+        prepare()
+        return
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="action")
+    commands.add_parser("status", help="inspect current session and ticket")
+    commands.add_parser("off", help="cancel and remove this project's drop-in")
+    once = commands.add_parser("once", help="arm a tested, trusted candidate for one Shell start")
+    once.add_argument("directory", type=Path)
+    args = parser.parse_args()
+    if args.action == "once":
+        arm(args.directory / NAME)
+    elif args.action == "off":
+        off()
+    else:
+        print("Current Shell —", loaded())
+        print("Trial ticket —", "pending, subject to runtime checks" if TICKET.exists() else "none")
+        print("Project drop-in —", "present" if DROPIN.exists() else "absent")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, RuntimeError, sp.SubprocessError):
+        sys.exit("Trial unavailable. Check docs/experiment.md for compatibility and recovery.")

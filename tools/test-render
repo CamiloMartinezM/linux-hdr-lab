@@ -1,0 +1,91 @@
+#!/usr/bin/bash
+# SPDX-License-Identifier: GPL-3.0-only
+# Fedora 45 only. A second Shell, a private bus and one virtual monitor.
+set -euo pipefail
+umask 077
+ulimit -c 0
+export LC_ALL=C.UTF-8
+root=$(dirname "$(dirname "$(realpath "$0")")")
+export root
+if [[ ${1:-} == --help || $# == 0 ]]; then
+    echo 'Usage: tools/test-render {stock|candidate DIR} [--rgb-only] [--vlc] [--clip]'
+    echo 'Read docs/experiment.md first. Only use a trusted build on the specified stack.'
+    exit 0
+fi
+if (( EUID == 0 )) || [[ "$(rpm -q mutter gnome-shell)" != $'mutter-51.2-1.fc45.x86_64\ngnome-shell-51.2-1.fc45.x86_64' ]]; then
+    echo 'Requires the documented Fedora GNOME packages and a normal user.' >&2
+    exit 1
+fi
+export mode=$1
+shift
+case $mode in
+    stock) library=/usr/lib64/libmutter-51.so.0 ;;
+    candidate)
+        library=$(realpath -e -- "${1:?Provide a candidate directory}/libmutter-51.so.0")
+        shift ;;
+    *) echo 'Use stock or candidate.' >&2; exit 2 ;;
+esac
+export HDR_CLIP=
+for arg in "$@"; do
+    case $arg in
+        --vlc|--rgb-only) ;;
+        --clip)
+            HDR_CLIP=$(cd "$root"; /usr/bin/python3 -B -c 'from hdr_lab.sample import get; print(get())' 2>/dev/null) ||
+                { echo 'Run ./hdr-lab sample first.' >&2; exit 1; } ;;
+        *) echo 'Unknown option. See --help.' >&2; exit 2 ;;
+    esac
+done
+export HDR_TMP
+HDR_TMP=$(mktemp -d "${XDG_RUNTIME_DIR:?Run from a user session}/hdr.XXXXXXXX")
+cleanup() {
+    # Never descend into active portal mounts when removing a temporary HOME.
+    for i in {1..100}; do
+        if mounts=$(findmnt --raw --noheadings --output TARGET) && [[ $mounts != *"$HDR_TMP/"* ]]; then
+            rm -rf --one-file-system -- "$HDR_TMP"
+            return
+        fi
+        sleep 0.1
+    done
+    echo 'Private mounts remain. Leaving temporary runtime data for logout.' >&2
+}
+trap cleanup EXIT
+cd "$root/tools/virtual"
+if [[ $mode == candidate ]]; then
+    install -m 700 -- "$library" "$HDR_TMP/libmutter-51.so.0"
+fi
+export HOME="$HDR_TMP/home" XDG_RUNTIME_DIR="$HDR_TMP/run"
+export XDG_CONFIG_HOME="$HOME/.config" XDG_DATA_HOME="$HOME/.local/share"
+export XDG_CACHE_HOME="$HOME/.cache" XDG_STATE_HOME="$HOME/.local/state"
+unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET XAUTHORITY GNOME_SETUP_DISPLAY SESSION_MANAGER \
+    DBUS_SESSION_BUS_ADDRESS DBUS_STARTER_ADDRESS GJS_PATH XDG_ACTIVATION_TOKEN XDG_SESSION_ID \
+    LD_LIBRARY_PATH LD_PRELOAD GI_TYPELIB_PATH FFREPORT WAYLAND_DEBUG
+export GSETTINGS_BACKEND=memory MUTTER_DEBUG_FORCE_HDR=1 NO_AT_BRIDGE=1 GTK_A11Y=none GIO_USE_VFS=local
+export XDG_SESSION_TYPE=wayland
+mkdir -pm700 "$HOME" "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME"
+gi-compile-repository Readback-1.gir -o "$HDR_TMP/Readback-1.typelib"
+cc -O2 -shared -fPIC -o "$HDR_TMP/libreadback.so" readback.c \
+    $(pkg-config --cflags --libs gobject-2.0) /usr/lib64/mutter-51/libmutter-cogl-51.so.0
+if ! timeout --kill-after=8s 150s dbus-run-session -- bash -c '
+    set -eu
+    env GI_TYPELIB_PATH="$HDR_TMP" LD_LIBRARY_PATH="$HDR_TMP" \
+        gnome-shell --wayland --headless --no-x11 --virtual-monitor=1920x1080 \
+          --automation-script="$root/tools/virtual/probe.js" >"$HDR_TMP/shell.log" 2>&1 &
+    pid=$!
+    finish() {
+        echo exit >"$HDR_TMP/request"
+        for i in {1..40}; do kill -0 "$pid" 2>/dev/null || break; sleep .1; done
+        kill "$pid" 2>/dev/null || true
+        wait "$pid" || true
+    }
+    trap finish EXIT
+    for i in {1..150}; do
+        [[ -s "$HDR_TMP/ready" ]] && break
+        kill -0 "$pid" || exit 1
+        sleep .1
+    done
+    [[ -s "$HDR_TMP/ready" ]]
+    /usr/bin/python3 -IB "$root/tools/virtual/check.py" "$pid" "$@"
+' test "$@" 2>"$HDR_TMP/session.log"; then
+    echo 'Virtual test failed or timed out. Check prerequisites and reported stage. No login changes.' >&2
+    exit 1
+fi

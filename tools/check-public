@@ -1,0 +1,89 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-3.0-only
+"""Review publishable paths, including untracked files. Never print matched private text."""
+
+import hashlib
+import re
+import subprocess as sp
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+# Allow only the reviewed bytes, including the credits embedded in each animation.
+REVIEWED_PREVIEWS = {
+    "docs/demo.avif": "014b24e9c300a97ff40722dc7daae2adb3953dfcaca4989ea0649249e6441124",
+    "docs/scenes.avif": "d5986df02e164b3a5df270fe5a1ef8177025927796670512b5c4b5f4e4f82b54",
+}
+ALLOWED_SUFFIXES = {".md", ".py", ".c", ".js", ".gir", ".patch", ".txt"}
+ALLOWED_NAMES = {
+    ".gitignore",
+    "pyproject.toml",
+    "LICENSE",
+    "hdr-lab",
+    "tools/build-mutter",
+    "tools/session",
+    "tools/test-render",
+    "tools/test-session",
+    "tools/check-public",
+}
+CHECKS = {
+    "local path": r"(?i)(?:/(?:home|Users)/[^ /\n]+|/run/(?:media/[^ /\n]+|user/\d+)|/m[n]t/[^ /\n]+|[a-z]:\\Users\\|file:/{3})",
+    "private address": r"\b(?:192\.168|10\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3}\b",
+    "hardware or account identifier": r"(?i)\b(?:[a-f0-9]{2}:){5}[a-f0-9]{2}\b|\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b",
+    "raw trace": r"(?:^|\s)\d{2}:\d{2}:\d{2}\.\d{5,}|^.*\b(?:wl_registry|wl_display)#\d+\.",
+    "credentials": r"-----BEGIN [A-Z ]*PRIVATE KEY|(?:gh[pousr]_|github_pat_)[a-zA-Z0-9_]{20,}",
+}
+
+
+def audit(name: str, path: Path) -> str | None:
+    """Report a category, never an excerpt from the file."""
+    if path.is_symlink() or not path.is_file():
+        return "unexpected file type"
+    if name in REVIEWED_PREVIEWS:
+        digest = hashlib.sha256()
+        with path.open("rb") as stream:
+            for block in iter(lambda: stream.read(65536), b""):
+                digest.update(block)
+        if digest.hexdigest() != REVIEWED_PREVIEWS[name]:
+            return "changed README animation"
+        return None
+    if path.stat().st_size > 256_000:
+        return "unexpected file type or size"
+    if path.suffix not in ALLOWED_SUFFIXES and name not in ALLOWED_NAMES:
+        return "unreviewed file type"
+    try:
+        body = path.read_text(encoding="utf-8")
+    except UnicodeError:
+        return "binary data"
+    if "\0" in body:
+        return "binary data"
+    for label, pattern in CHECKS.items():
+        if re.search(pattern, name + "\n" + body, re.MULTILINE):
+            return label
+    return None
+
+
+def main() -> int:
+    """Inspect the working tree and index names without creating an index or staging files."""
+    names = (
+        sp.check_output(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"], cwd=ROOT)
+        .decode()
+        .split("\0")
+    )
+    count = 0
+    failed = bool(REVIEWED_PREVIEWS.keys() - set(names))
+    if failed:
+        print("A reviewed README animation is missing or ignored.")
+    for name in filter(None, names):
+        count += 1
+        issue = audit(name, ROOT / name)
+        if issue:
+            print(f"Review file {count} in git ls-files order — {issue}")
+            failed = True
+    if not failed:
+        print(f"Checked {count} working files. Also review ignored files and any staged diff manually.")
+    return int(failed or not count)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

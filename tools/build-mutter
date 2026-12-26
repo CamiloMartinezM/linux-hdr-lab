@@ -1,0 +1,49 @@
+#!/usr/bin/bash
+# SPDX-License-Identifier: GPL-3.0-only
+# Build exactly the source snapshot tested here. Never install to the host.
+set -euo pipefail
+export LC_ALL=C.UTF-8
+umask 077
+if [[ ${1:-} == --help ]] || (( $# != 2 )); then
+    echo 'Usage: tools/build-mutter mutter-51.2.tar.xz NEW_OUTPUT_DIRECTORY'
+    echo 'Needs the Fedora 45 build requirements. See docs/experiment.md.'
+    [[ $# -ge 1 && $1 == --help ]] && exit 0
+    exit 2
+fi
+root=$(dirname "$(dirname "$(realpath "$0")")")
+tarball=$(realpath -e -- "$1")
+dest=$(realpath -m -- "$2")
+if (( EUID == 0 )) || [[ -e "$dest" || -L "$2" || "$dest/" == "$root/"* ]]; then
+    echo 'Use a normal account and a new directory outside the checkout.' >&2
+    exit 2
+fi
+expected=6dbdcb65e7ee8b7821ca97875347d804ba9207720169eba307a321f025181b3d
+if [[ "$(sha256sum <"$tarball" | cut -d' ' -f1)" != "$expected" ]]; then
+    echo 'Unexpected source. Check the release and archive integrity.' >&2
+    exit 1
+fi
+work=$(mktemp -d /var/tmp/hdr-build.XXXXXXXX)
+trap 'rm -rf -- "$work"' EXIT
+cd "$work"
+tar -xf "$tarball"
+patch --batch --forward --fuzz=0 -p1 -d mutter-51.2 < "$root/patches/mutter/mutter-51.2-pq.patch"
+export CFLAGS="${CFLAGS:--O2 -g0 -fstack-protector-strong -fstack-clash-protection -fcf-protection -D_FORTIFY_SOURCE=3 -fPIC} -ffile-prefix-map=$work=."
+export LDFLAGS="${LDFLAGS:--Wl,-z,relro,-z,now}"
+meson setup out mutter-51.2 --buildtype=plain --prefix=/usr --libdir=lib64 \
+    --sysconfdir=/etc --localstatedir=/var --wrap-mode=nodownload \
+    -Dtests=disabled -Dintrospection=false -Ddevkit=disabled \
+    -Dbash_completion=false -Dxwayland_path=/usr/bin/Xwayland
+nice -n 10 ninja -C out -j "${JOBS:-4}"
+DESTDIR="$work/image" meson install -C out --no-rebuild --strip
+lib=image/usr/lib64/libmutter-51.so.0.0.0
+readelf -d "$lib" >dynamic
+grep -Fq 'Library soname: [libmutter-51.so.0]' dynamic
+if grep -E 'RPATH|RUNPATH' dynamic | grep -vE '\[/usr/lib64/mutter-51\]$'; then
+    echo 'Unexpected library search path.' >&2
+    exit 1
+fi
+ldd -r "$lib" >deps 2>&1
+if grep -E 'not found|undefined symbol' deps; then exit 1; fi
+mkdir -- "$dest"
+install -m 700 "$lib" "$dest/libmutter-51.so.0"
+echo 'Candidate built. No session or system files were changed.'

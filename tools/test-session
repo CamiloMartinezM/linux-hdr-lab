@@ -1,0 +1,111 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-3.0-only
+"""Exercise the one-start gate in a private HOME and a transient linker-only unit."""
+
+import argparse
+import contextlib
+import io
+import os
+import runpy
+import subprocess as sp
+import tempfile
+from pathlib import Path
+from unittest.mock import patch
+
+
+def check(ok: bool) -> None:
+    """Stop immediately on a failed safety invariant, including under Python -O."""
+    if not ok:
+        raise SystemExit("Login gate test failed")
+
+
+def test(root: Path, candidate: Path) -> None:
+    """Use a real linker and user service manager, leaving the active Shell unit alone."""
+    runtime = root / "run"
+    runtime.mkdir(mode=0o700)
+    with patch.dict(os.environ, {"HOME": str(root), "XDG_RUNTIME_DIR": str(runtime)}):
+        guard = runpy.run_path(str(Path(__file__).with_name("session")))
+    ticket, env, conf = (guard[k] for k in ("TICKET", "ENV", "DROPIN"))
+    check(all(p.is_relative_to(root) for p in (ticket, env, conf, guard["LIB"], guard["GUARD"])))
+    scope = guard["arm"].__globals__
+
+    def fake_query(program: str, *args: str) -> str:
+        """Report a matching package set and no conflicting overrides."""
+        return str(guard["PACKAGES"]) if program.endswith("rpm") else ""
+
+    def arm() -> None:
+        with patch.dict(
+            scope,
+            {
+                "loaded": lambda: "system",
+                "reload_units": lambda: None,
+                "query": fake_query,
+            },
+        ):
+            guard["arm"](candidate)
+        check(conf.is_file() and ticket.is_file() and not env.exists())
+
+    arm()
+    guard["prepare"]()
+    check(env.is_file() and not ticket.exists())
+    guard["prepare"]()
+    check(not env.exists())
+    arm()
+    extra = guard["LIB"] / "extra"
+    extra.touch()
+    try:
+        guard["prepare"]()
+    except RuntimeError:
+        pass
+    check(not env.exists() and not ticket.exists())
+    extra.unlink()
+    arm()
+    ticket.write_bytes(b"[]")
+    guard["prepare"]()
+    check(not env.exists() and not ticket.exists())
+    print("PASS — interrupted launch, extra library and runtime mismatch")
+    arm()
+    body = conf.read_text().replace("%h", str(root)).replace("%t", str(runtime))
+    opts = ["--property=" + line for line in body.splitlines() if "=" in line and not line.startswith("#")]
+
+    def resolves() -> bool:
+        """Use the exact pre/post hooks but launch ldd instead of the desktop."""
+        args = [
+            "systemd-run",
+            "--user",
+            "--wait",
+            "--quiet",
+            "--collect",
+            "--pipe",
+            "--service-type=oneshot",
+            "-p",
+            "Environment=HOME=" + str(root),
+            "-p",
+            "Environment=XDG_RUNTIME_DIR=" + str(runtime),
+            *opts,
+            "/usr/bin/ldd",
+            "/usr/bin/gnome-shell",
+        ]
+        return str(guard["LIB"] / guard["NAME"]) in sp.check_output(args, text=True, timeout=30)
+
+    check(resolves() and not ticket.exists() and not env.exists())
+    check(not resolves() and not env.exists())
+    with patch.dict(scope, {"reload_units": lambda: None}):
+        guard["off"]()
+    check(not conf.exists())
+    print("PASS — one private linker launch, automatic return to system library, disarm")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("directory", type=Path, help="trusted build directory from tools/build-mutter")
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix="hdr-guard-", dir="/var/tmp") as tmp:
+        with (
+            patch.dict(os.environ, {"LD_LIBRARY_PATH": "", "LD_PRELOAD": ""}),
+            contextlib.redirect_stdout(io.StringIO()) as output,
+        ):
+            test(Path(tmp), args.directory / "libmutter-51.so.0")
+        for line in output.getvalue().splitlines():
+            if line.startswith("PASS"):
+                print(line)
