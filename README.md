@@ -11,14 +11,14 @@
   <img src="docs/demo.avif" alt="Five side-by-side GNOME tests. As SDR white drops, the HDR grays, white shirt, sky and sparks dim on stock GNOME and stay steady on the patched build. The last scene compares a subtle green tint.">
 </p>
 
-**Watch the HDR grays, then the white shirt.** On stock GNOME 51.2 (left), both dimmed along with the desktop. On the patched build (right), they held steady.
+**Watch the HDR grays, then the white shirt.** On stock [GNOME](https://www.gnome.org/) 51.2 (left), both dimmed along with the desktop. On the right, a patch to [Mutter](https://gitlab.gnome.org/GNOME/mutter), GNOME's Wayland compositor, kept both steady.
 
 The [two animations](docs/media.md#readme-previews) use 10-bit HDR AVIF at 60 fps. Your browser may tone-map them to SDR or show only the first frame. Run the [live test](#-first-run) to check your own display.
 
 If your desktop looks washed out or dimming it also darkens a movie, check three things separately.
 
 1. Does your desktop have HDR enabled on the right display?
-2. Does your player actually send a 10-bit PQ image to Wayland?
+2. Does your player send a 10-bit PQ image to the [Wayland](https://wayland.freedesktop.org/) compositor?
 3. Can you change the brightness of ordinary SDR content while HDR levels stay steady?
 
 Start with the unmodified desktop and player. The basic commands run from the checkout, leave your settings alone and never require root. The optional GNOME experiment is separate.
@@ -27,7 +27,13 @@ If you're using a coding assistant, point it to [AGENTS.md](AGENTS.md) and ask i
 
 ## 🚀 First run
 
-Use a terminal in your Wayland session. You need Python 3.10+ and, for GNOME display detection, PyGObject. The offline test uses mpv with `dmabuf-wayland`, VA-API HEVC Main 10 decoding, FFmpeg with `libx265` and `ffprobe`. Package builds vary, even within a distribution. [Check available packages and codecs](docs/troubleshooting.md#a-tool-or-codec-is-missing).
+Open a terminal in your Wayland session. The offline comparison uses the following tools.
+
+- [Python](https://www.python.org/) 3.10 or later, plus [PyGObject](https://pygobject.gnome.org/) for GNOME display detection.
+- [mpv](https://mpv.io/) with `dmabuf-wayland` and [VA-API](https://github.com/intel/libva) decoding for HEVC Main 10.
+- [FFmpeg](https://ffmpeg.org/) with `libx265` and [`ffprobe`](https://ffmpeg.org/ffprobe.html).
+
+Package builds vary, even within a distribution. [Check available packages and codecs](docs/troubleshooting.md#a-tool-or-codec-is-missing).
 
 ```sh
 ./hdr-lab doctor
@@ -50,7 +56,7 @@ Note the initial brightness. Change **only the desktop's SDR brightness or refer
 
 **Already working?** [Save the working path as an opt-in mpv profile](docs/troubleshooting.md#keep-the-working-player-settings).
 
-**No VA-API or HEVC encoder?** The public clip plays through mpv's Vulkan renderer without needing libx265 or hardware decoding. Press **f** in mpv for a window next to ordinary SDR content. Other Wayland desktops can try `--manual` after checking HDR and window placement themselves. The GNOME patch only applies to Mutter.
+**No VA-API or HEVC encoder?** The public clip plays through mpv's [Vulkan](https://www.vulkan.org/) renderer without needing libx265 or hardware decoding. Press **f** in mpv for a window next to ordinary SDR content. Other Wayland desktops can try `--manual` after checking HDR and window placement themselves. The GNOME patch only applies to [Mutter](https://gitlab.gnome.org/GNOME/mutter).
 
 ## 🎬 Try real scenes
 
@@ -86,7 +92,7 @@ Only `sample` requests a download. It verifies the [10-second 4K HDR10 AV1 clip]
 | --- | --- |
 | `./hdr-lab play` | Same five PQ levels on black using mpv GPU Next, Vulkan and Wayland. Look on the right. |
 | `./hdr-lab play --player direct` | Same levels via VA-API P010, with no subtitle surface. |
-| `./hdr-lab play --clip --player vlc` | Optional VLC 4 development path with libplacebo, Vulkan and Wayland. [Setup and caveats](docs/troubleshooting.md#vlc) |
+| `./hdr-lab play --clip --player vlc` | Optional [VLC](https://www.videolan.org/vlc/) 4 development build with [libplacebo](https://libplacebo.org/), Vulkan and Wayland. [Setup and caveats](docs/troubleshooting.md#vlc) |
 
 A successful report means the client committed a BT.2020 PQ description and logged matching 10-bit transport evidence during this test. It cannot certify the cable signal, panel depth, peak luminance or the creative intent of a scene. [Wayland specifies color per surface](https://wayland.app/protocols/color-management-v1), so an HDR file, a player badge or the monitor's HDR indicator alone cannot establish that the video arrived as HDR.
 
@@ -94,12 +100,12 @@ A successful report means the client committed a BT.2020 PQ description and logg
 
 | Question | Windows | Linux and the GNOME configuration tested here |
 | --- | --- | --- |
-| Can I dim SDR separately? | The [external-display SDR slider](https://support.microsoft.com/en-us/windows/hardware/display-graphics/hdr-settings-in-windows) changes SDR relative to HDR. Built-in displays have different brightness controls. | Linux desktops choose their own policies. [Mutter 51.2's HDR brightness control](https://github.com/GNOME/mutter/blob/51.2/src/backends/meta-backlight-ref-white.c) changed the reference used in our composited SDR and PQ tests. The experiment kept PQ patches steady while SDR changed. |
+| Can I dim SDR separately? | The [external-display SDR slider](https://support.microsoft.com/en-us/windows/hardware/display-graphics/hdr-settings-in-windows) changes SDR relative to HDR. Built-in displays have different brightness controls. | Linux desktops choose their own policies. In [Mutter](https://gitlab.gnome.org/GNOME/mutter) 51.2, the [HDR brightness control](https://github.com/GNOME/mutter/blob/51.2/src/backends/meta-backlight-ref-white.c) changed the reference used in our composited SDR and PQ tests. The experiment kept PQ patches steady while SDR changed. |
 | Can I calibrate highlights and adjust saturation? | The [Windows HDR Calibration app](https://support.microsoft.com/en-us/windows/hardware/display-graphics/calibrate-your-hdr-display-using-the-windows-hdr-calibration-app) provides guided patterns and a saturation adjustment on supported hardware. | The tested GNOME Displays panel lacked an equivalent guided HDR workflow. These signals can reveal a problem. Measuring luminance or validating color accuracy requires an instrument. |
 | Does enabling HDR cover every application? | Windows also depends on the application, display and graphics path. | [GNOME's Wayland HDR support](https://release.gnome.org/48/) needs cooperating clients. The tested VLC 3 builds sent SDR via XWayland. Native mpv and a specific VLC 4 build sent PQ. Results can differ across versions, drivers, browsers and other compositors. |
 | Does the fix cover every format? | Windows HDR support also varies by format and device. | We tested composited BT.2020 PQ. No claim is made for HLG, dynamic metadata, direct scanout, games, streaming DRM or automatic SDR-to-HDR conversion. The patch adds no calibration or metadata passthrough. |
 
-**Result on the reference stack.** When virtual reference white dropped from 203 to 83 cd/m², the 100-nit PQ patch fell from code 129 to 107 on stock Mutter. It held at 129 with the experiment. SDR still dimmed. A separate P010 conversion correction removed a small neutral-gray bias. The figures come from 8-bit readbacks of a virtual output. Physical panel luminance was outside the test. [Versions, exact results and limits](docs/results.md)
+**Result on the reference stack.** When virtual reference white dropped from 203 to 83 cd/m², the 100-nit PQ patch fell from code 129 to 107 on stock [Mutter](https://gitlab.gnome.org/GNOME/mutter). It held at 129 with the experiment. SDR still dimmed. A separate P010 conversion correction removed a small neutral-gray bias. The figures come from 8-bit readbacks of a virtual output. Physical panel luminance was outside the test. [Versions, exact results and limits](docs/results.md)
 
 Colors that look more saturated can also reflect a wide-gamut display stretching SDR. Judge neutrals, retained highlights and the signal checks before changing saturation. This project leaves your picture presets and player configuration alone.
 
@@ -132,7 +138,7 @@ Review the files yourself. When reporting results, summarize the tests or review
 
 The original tools, tests and documentation use [GNU GPLv3 only](LICENSE) (`GPL-3.0-only`).
 
-The Mutter and mpv patches retain their upstream terms. The moving bars are CC0. The Netflix frames used in the animations and the live scene test are CC BY 4.0. See [licensing and upstream credits](NOTICE.md) for details.
+The [Mutter](https://gitlab.gnome.org/GNOME/mutter) and [mpv](https://mpv.io/) patches retain their upstream terms. The moving bars are CC0. The Netflix frames used in the animations and the live scene test are CC BY 4.0. See [licensing and upstream credits](NOTICE.md) for details.
 
 ---
 
